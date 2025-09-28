@@ -1,0 +1,89 @@
+cmake_minimum_required(VERSION 3.16)
+project(srtla_rec VERSION 1.0.0)
+
+# Set C++ standard
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Windows-specific libraries and settings
+if(WIN32)
+    set(WINDOWS_LIBS ws2_32 advapi32)
+    add_definitions(-DNOMINMAX -D_WIN32_WINNT=0x0601)
+else()
+    set(WINDOWS_LIBS "")
+endif()
+
+# Find spdlog or use header-only version
+find_package(spdlog QUIET)
+if(NOT spdlog_FOUND)
+    message(STATUS "spdlog not found, using header-only mode")
+    set(SPDLOG_HEADER_ONLY ON)
+    # Download spdlog headers if needed
+    include(FetchContent)
+    FetchContent_Declare(
+        spdlog
+        GIT_REPOSITORY https://github.com/gabime/spdlog.git
+        GIT_TAG v1.12.0
+    )
+    FetchContent_MakeAvailable(spdlog)
+endif()
+
+add_library(common_obj OBJECT
+    src/common.c
+    src/common.h)
+
+# Link Windows libraries to common_obj if needed
+if(WIN32)
+    target_link_libraries(common_obj PRIVATE ${WINDOWS_LIBS})
+endif()
+
+add_executable(srtla_rec
+    src/receiver.cpp
+    src/receiver.h)
+
+target_include_directories(srtla_rec PRIVATE
+    "deps/argparse/include")
+
+if(WIN32)
+    target_link_libraries(srtla_rec PRIVATE
+        common_obj
+        spdlog::spdlog
+        ${WINDOWS_LIBS}
+    )
+else()
+    target_link_libraries(srtla_rec PRIVATE
+        common_obj
+        spdlog::spdlog
+        -Wl,-rpath,/usr/local/lib
+    )
+endif()
+
+target_compile_features(srtla_rec PRIVATE cxx_std_17)
+target_compile_definitions(srtla_rec PUBLIC VERSION="${CMAKE_PROJECT_VERSION}")
+
+add_executable(srtla_send
+    src/sender.cpp
+    src/sender.h)
+
+target_include_directories(srtla_send PRIVATE
+    "deps/argparse/include")
+
+if(WIN32)
+    target_link_libraries(srtla_send PRIVATE
+        common_obj
+        spdlog::spdlog
+        ${WINDOWS_LIBS}
+    )
+else()
+    target_link_libraries(srtla_send PRIVATE
+        common_obj
+        spdlog::spdlog
+        -Wl,-rpath,/usr/local/lib
+    )
+endif()
+
+target_compile_features(srtla_send PRIVATE cxx_std_17)
+target_compile_definitions(srtla_send PUBLIC VERSION="${CMAKE_PROJECT_VERSION}")
+
+set(CMAKE_BUILD_TYPE RelWithDebInfo)
+install(TARGETS srtla_rec srtla_send RUNTIME DESTINATION bin)

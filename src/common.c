@@ -18,31 +18,104 @@
     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
-#include <endian.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <time.h>
 
+#ifdef _WIN32
+    #include <winsock2.h>
+    #include <ws2tcpip.h>
+    #include <windows.h>
+    #include <wincrypt.h>
+    #pragma comment(lib, "advapi32.lib")
+    #ifndef INADDR_NONE
+    #define INADDR_NONE 0xffffffff
+    #endif
+#else
+    #include <endian.h>
+    #include <sys/socket.h>
+    #include <netinet/in.h>
+    #include <arpa/inet.h>
+#endif
+
+#include <time.h>
 #include "common.h"
+
+#ifdef _WIN32
+// Windows Winsock initialization
+int winsock_init() {
+    WSADATA wsaData;
+    int result = WSAStartup(MAKEWORD(2, 2), &wsaData);
+    return (result == 0) ? 0 : -1;
+}
+
+void winsock_cleanup() {
+    WSACleanup();
+}
+
+// Windows clock_gettime implementation
+int clock_gettime_win(int clk_id, struct timespec *spec) {
+    LARGE_INTEGER freq, count;
+    if (!QueryPerformanceFrequency(&freq) || !QueryPerformanceCounter(&count)) {
+        return -1;
+    }
+    
+    spec->tv_sec = count.QuadPart / freq.QuadPart;
+    spec->tv_nsec = ((count.QuadPart % freq.QuadPart) * 1000000000LL) / freq.QuadPart;
+    
+    return 0;
+}
+#endif
 
 #define ADDR_BUF_SZ 50
 char _global_addr_buf[ADDR_BUF_SZ];
 const char *print_addr(struct sockaddr *addr) {
-  struct sockaddr_in *ain = (struct sockaddr_in *)addr;
-  return inet_ntop(ain->sin_family, &ain->sin_addr, _global_addr_buf, ADDR_BUF_SZ);
+  const char *result = NULL;
+  
+  if (addr->sa_family == AF_INET) {
+    struct sockaddr_in *ain = (struct sockaddr_in *)addr;
+    result = inet_ntop(AF_INET, &ain->sin_addr, _global_addr_buf, ADDR_BUF_SZ);
+  } else if (addr->sa_family == AF_INET6) {
+    struct sockaddr_in6 *ain6 = (struct sockaddr_in6 *)addr;
+    
+    // Check if this is an IPv4-mapped IPv6 address
+    if (IN6_IS_ADDR_V4MAPPED(&ain6->sin6_addr)) {
+      // Extract the IPv4 address from the IPv6 address
+      uint32_t ipv4_addr = *((uint32_t*)&ain6->sin6_addr.s6_addr[12]);
+      struct in_addr ipv4;
+      ipv4.s_addr = ipv4_addr;
+      result = inet_ntop(AF_INET, &ipv4, _global_addr_buf, ADDR_BUF_SZ);
+    } else {
+      result = inet_ntop(AF_INET6, &ain6->sin6_addr, _global_addr_buf, ADDR_BUF_SZ);
+    }
+  }
+  
+  if (result == NULL) {
+    // Return a safe default if inet_ntop fails
+    return "UNKNOWN";
+  }
+  return result;
 }
 
 int port_no(struct sockaddr *addr) {
-  struct sockaddr_in *ain = (struct sockaddr_in *)addr;
-  return ntohs(ain->sin_port);
+  if (addr->sa_family == AF_INET) {
+    struct sockaddr_in *ain = (struct sockaddr_in *)addr;
+    return ntohs(ain->sin_port);
+  } else if (addr->sa_family == AF_INET6) {
+    struct sockaddr_in6 *ain6 = (struct sockaddr_in6 *)addr;
+    return ntohs(ain6->sin6_port);
+  }
+  return 0; // Unknown family
 }
 
 int parse_ip(struct sockaddr_in *addr, char *ip_str) {
+#ifdef _WIN32
+  unsigned long ip = inet_addr(ip_str);
+  if (ip == INADDR_NONE) return -1;
+#else
   in_addr_t ip = inet_addr(ip_str);
   if (ip == -1) return -1;
+#endif
 
   memset(addr, 0, sizeof(*addr));
   addr->sin_family = AF_INET;
@@ -59,7 +132,11 @@ int parse_port(char *port_str) {
 
 int get_seconds(time_t *s) {
   struct timespec ts;
+#ifdef _WIN32
+  int ret = clock_gettime_win(CLOCK_MONOTONIC_COARSE, &ts);
+#else
   int ret = clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+#endif
   if (ret != 0) return -1;
   *s = ts.tv_sec;
   return 0;
@@ -67,7 +144,11 @@ int get_seconds(time_t *s) {
 
 int get_ms(uint64_t *ms) {
   struct timespec ts;
+#ifdef _WIN32
+  int ret = clock_gettime_win(CLOCK_MONOTONIC_COARSE, &ts);
+#else
   int ret = clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+#endif
   if (ret != 0) return -1;
   *ms = ((uint64_t)(ts.tv_sec)) * 1000 + ((uint64_t)(ts.tv_nsec)) / 1000 / 1000;
 

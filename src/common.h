@@ -1,7 +1,22 @@
 /*
     srtla_rec - SRT transport proxy with link aggregation, forked by IRLToolkit
     Copyright (C) 2020-2021 BELABOX project
-    Copyright (C) 2024 IRLToolkit Inc.
+   # Windows-s# Windows-specific functions
+#ifdef _WIN32
+int winsock_init();
+void winsock_cleanup();
+int clock_gettime_win(int clk_id, struct timespec *spec);
+#define CLOCK_MONOTONIC_COARSE 0
+#endiffunctions
+#ifdef _WIN32
+int winsock_init();
+void winsock_cleanup();
+int clock_gettime_win(int clk_id, struct timespec *spec);
+#define CLOCK_MONOTONIC_COARSE 0
+#endif
+
+int get_seconds(time_t *s);
+int get_ms(uint64_t *ms);(C) 2024 IRLToolkit Inc.
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU Affero General Public License as published by
@@ -16,6 +31,55 @@
     You should have received a copy of the GNU Affero General Public License
     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
+
+#ifndef COMMON_H
+#define COMMON_H
+
+// Windows compatibility includes
+#ifdef _WIN32
+    #include <winsock2.h>
+    #include <ws2tcpip.h>
+    #include <windows.h>
+    #include <io.h>
+    #ifndef NOMINMAX
+    #define NOMINMAX
+    #endif
+    #pragma comment(lib, "ws2_32.lib")
+    
+    // Windows socket compatibility
+    typedef int socklen_t;
+    #define close closesocket
+    #define SHUT_RDWR SD_BOTH
+    
+    // Don't redefine close for C++ streams
+    #ifdef __cplusplus
+    #undef close
+    #define CLOSE_SOCKET closesocket
+    #else
+    #define CLOSE_SOCKET closesocket
+    #endif
+    
+    // Endianness functions for Windows
+    #define be16toh(x) ntohs(x)
+    #define be32toh(x) ntohl(x)
+    #define htobe16(x) htons(x)
+    #define htobe32(x) htonl(x)
+    
+#else
+    #include <sys/socket.h>
+    #include <netinet/in.h>
+    #include <arpa/inet.h>
+    #include <netdb.h>
+    #include <unistd.h>
+    #include <endian.h>
+#endif
+
+#include <time.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define MTU 1500
 
@@ -49,7 +113,15 @@
 #define SEND_BUF_SIZE (32 * 1024 * 1024)
 #define RECV_BUF_SIZE (32 * 1024 * 1024)
 
-typedef struct __attribute__((__packed__)) {
+// Windows compatibility for packed structures
+#ifdef _WIN32
+    #pragma pack(push, 1)
+    #define PACKED
+#else
+    #define PACKED __attribute__((__packed__))
+#endif
+
+typedef struct PACKED {
   uint16_t type;
   uint16_t subtype;
   uint32_t info;
@@ -57,7 +129,7 @@ typedef struct __attribute__((__packed__)) {
   uint32_t dest_id;
 } srt_header_t;
 
-typedef struct __attribute__((__packed__)) {
+typedef struct PACKED {
   srt_header_t header;
   uint32_t version;
   uint16_t enc_field;
@@ -71,10 +143,22 @@ typedef struct __attribute__((__packed__)) {
   char     peer_ip[16];
 } srt_handshake_t;
 
-typedef struct __attribute__((__packed__)) {
+typedef struct PACKED {
   uint8_t address_family;
   uint8_t address[16];
 } srtla_ext_irltk_cip_res;
+
+#ifdef _WIN32
+    #pragma pack(pop)
+#endif
+
+// Windows-specific functions
+#ifdef _WIN32
+int winsock_init();
+void winsock_cleanup();
+int clock_gettime_win(int clk_id, struct timespec *spec);
+#define CLOCK_MONOTONIC_COARSE 0
+#endif
 
 int get_seconds(time_t *s);
 int get_ms(uint64_t *ms);
@@ -93,3 +177,9 @@ int is_srtla_keepalive(void *pkt, int len);
 int is_srtla_reg1(void *pkt, int len);
 int is_srtla_reg2(void *pkt, int len);
 int is_srtla_reg3(void *pkt, int len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // COMMON_H

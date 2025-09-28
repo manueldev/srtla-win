@@ -17,29 +17,86 @@
     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
-#include <arpa/inet.h>
-#include <endian.h>
-#include <errno.h>
-#include <netdb.h>
-#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <unistd.h>
-
-#include <fcntl.h>
+#include <errno.h>
 #include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <fstream>
 #include <vector>
 
+#ifdef _WIN32
+    #include <winsock2.h>
+    #include <ws2tcpip.h>
+    #include <windows.h>
+    #include <io.h>
+    #define poll WSAPoll
+    #define pollfd WSAPOLLFD
+    #define nfds_t ULONG
+    // Windows already defines POLLIN, POLLOUT, etc. correctly
+    // Socket creation with non-blocking flag
+    #define SOCK_NONBLOCK_WIN 1  // Custom flag for Windows
+    // fcntl alternatives
+    #define F_GETFL 1
+    #define F_SETFL 2  
+    #define O_NONBLOCK 1
+    #define fcntl fcntl_win
+    int fcntl_win(int fd, int cmd, int flags);
+#else
+    #include <arpa/inet.h>
+    #include <endian.h>
+    #include <netdb.h>
+    #include <netinet/in.h>
+    #include <sys/epoll.h>
+    #include <sys/socket.h>
+    #include <sys/types.h>
+    #include <unistd.h>
+    #include <fcntl.h>
+    #include <poll.h>
+#endif
+
 #include <argparse/argparse.hpp>
 
 #include "receiver.h"
+#ifdef _WIN32
+#include "win_utils.h"
+// Helper functions for Windows socket API compatibility
+inline void close_socket(int fd) {
+    closesocket(fd);
+}
+inline void close_file(std::ofstream& f) {
+    f.close();
+}
+#define SENDTO(sock, buf, len, flags, addr, addrlen) \
+    sendto(sock, (const char*)(buf), len, flags, addr, addrlen)
+#define RECVFROM(sock, buf, len, flags, addr, addrlen) \
+    recvfrom(sock, (char*)(buf), len, flags, addr, addrlen)
+#define RECV(sock, buf, len, flags) \
+    recv(sock, (char*)(buf), len, flags)
+#define SEND(sock, buf, len, flags) \
+    send(sock, (const char*)(buf), len, flags)
+#define SETSOCKOPT(sock, level, optname, optval, optlen) \
+    setsockopt(sock, level, optname, (const char*)(optval), optlen)
+#else
+inline void close_socket(int fd) {
+    close(fd);
+}
+inline void close_file(std::ofstream& f) {
+    f.close();
+}
+#define SENDTO(sock, buf, len, flags, addr, addrlen) \
+    sendto(sock, buf, len, flags, addr, addrlen)
+#define RECVFROM(sock, buf, len, flags, addr, addrlen) \
+    recvfrom(sock, buf, len, flags, addr, addrlen)
+#define RECV(sock, buf, len, flags) \
+    recv(sock, buf, len, flags)
+#define SEND(sock, buf, len, flags) \
+    send(sock, buf, len, flags)
+#define SETSOCKOPT(sock, level, optname, optval, optlen) \
+    SETSOCKOPT(sock, level, optname, optval, optlen)
+#endif
 
 int srtla_sock;
 // Use sockaddr_storage to handle both IPv4 and IPv6
@@ -51,21 +108,54 @@ std::vector<srtla_conn_group_ptr> conn_groups;
 /*
 Async I/O support
 */
-#define MAX_EPOLL_EVENTS 10
-
-int socket_epoll;
-
-int epoll_add(int fd, uint32_t events, void *priv_data) {
-  struct epoll_event ev = {0};
-  ev.events = events;
-  ev.data.ptr = priv_data;
-  return epoll_ctl(socket_epoll, EPOLL_CTL_ADD, fd, &ev);
-}
-
-int epoll_rem(int fd) {
-  struct epoll_event ev; // non-NULL for Linux < 2.6.9, however unlikely it is
-  return epoll_ctl(socket_epoll, EPOLL_CTL_DEL, fd, &ev);
-}
+#ifdef _WIN32
+    #define MAX_POLL_EVENTS 10
+    struct poll_data {
+        void *priv_data;
+    };
+    std::vector<WSAPOLLFD> poll_fds;
+    std::vector<struct poll_data> poll_data_vec;
+    
+    int poll_add(int fd, short events, void *priv_data) {
+        WSAPOLLFD pfd = {0};
+        pfd.fd = fd;
+        pfd.events = events;
+        poll_fds.push_back(pfd);
+        
+        struct poll_data pd;
+        pd.priv_data = priv_data;
+        poll_data_vec.push_back(pd);
+        
+        return 0;
+    }
+    
+    int poll_rem(int fd) {
+        for (size_t i = 0; i < poll_fds.size(); i++) {
+            if (poll_fds[i].fd == (SOCKET)fd) {
+                poll_fds.erase(poll_fds.begin() + i);
+                poll_data_vec.erase(poll_data_vec.begin() + i);
+                return 0;
+            }
+        }
+        return -1;
+    }
+    
+#else
+    #define MAX_EPOLL_EVENTS 10
+    int socket_epoll;
+    
+    int epoll_add(int fd, uint32_t events, void *priv_data) {
+      struct epoll_event ev = {0};
+      ev.events = events;
+      ev.data.ptr = priv_data;
+      return epoll_ctl(socket_epoll, EPOLL_CTL_ADD, fd, &ev);
+    }
+    
+    int epoll_rem(int fd) {
+      struct epoll_event ev; // non-NULL for Linux < 2.6.9, however unlikely it is
+      return epoll_ctl(socket_epoll, EPOLL_CTL_DEL, fd, &ev);
+    }
+#endif
 
 /*
 Misc helper functions
@@ -84,6 +174,9 @@ int const_time_cmp(const void *a, const void *b, int len) {
 }
 
 inline std::vector<char> get_random_bytes(size_t size) {
+#ifdef _WIN32
+  return get_random_bytes_win(size);
+#else
   std::vector<char> ret;
   ret.resize(size);
 
@@ -93,6 +186,7 @@ inline std::vector<char> get_random_bytes(size_t size) {
   f.close();
 
   return ret;
+#endif
 }
 
 uint16_t get_sock_local_port(int fd) {
@@ -104,8 +198,7 @@ uint16_t get_sock_local_port(int fd) {
 
 inline void srtla_send_reg_err(struct sockaddr_storage *addr) {
   uint16_t header = htobe16(SRTLA_TYPE_REG_ERR);
-  sendto(srtla_sock, &header, sizeof(header), 0, (struct sockaddr *)addr,
-         addr_len);
+  SENDTO(srtla_sock, &header, sizeof(header), 0, (struct sockaddr *)addr, addr_len);
 }
 
 /*
@@ -187,8 +280,12 @@ srtla_conn_group::~srtla_conn_group() {
 
   if (srt_sock > 0) {
     remove_socket_info_file();
+#ifdef _WIN32
+    poll_rem(srt_sock);
+#else
     epoll_rem(srt_sock);
-    close(srt_sock);
+#endif
+    close_socket(srt_sock);
   }
 }
 
@@ -215,8 +312,8 @@ void srtla_conn_group::write_socket_info_file() {
     f << print_addr((struct sockaddr *)&addr) << std::endl;
   f.close();
 
-  spdlog::debug("[Group: {}] Wrote SRTLA socket info file",
-                static_cast<void *>(this));
+  // spdlog::debug("[Group: %p] Wrote SRTLA socket info file",
+  //               static_cast<void *>(this));
 }
 
 void srtla_conn_group::remove_socket_info_file() {
@@ -233,7 +330,7 @@ void srtla_conn_group::remove_socket_info_file() {
 int register_group(struct sockaddr_storage *addr, char *in_buf, time_t ts) {
   if (conn_groups.size() >= MAX_GROUPS) {
     srtla_send_reg_err(addr);
-    spdlog::error("[{}:{}] Group registration failed: Max groups reached",
+    spdlog::error("[%s:%d] Group registration failed: Max groups reached",
                   print_addr((struct sockaddr *)addr),
                   port_no((struct sockaddr *)addr));
     return -1;
@@ -245,7 +342,7 @@ int register_group(struct sockaddr_storage *addr, char *in_buf, time_t ts) {
   group_find_by_addr(addr, group, conn);
   if (group) {
     srtla_send_reg_err(addr);
-    spdlog::error("[{}:{}] Group registration failed: Remote address already "
+    spdlog::error("[%s:%d] Group registration failed: Remote address already "
                   "registered to group",
                   print_addr((struct sockaddr *)addr),
                   port_no((struct sockaddr *)addr));
@@ -267,10 +364,10 @@ int register_group(struct sockaddr_storage *addr, char *in_buf, time_t ts) {
   std::memcpy(out_buf + sizeof(header), group->id.begin(), SRTLA_ID_LEN);
 
   // Send the REG2 packet
-  int ret = sendto(srtla_sock, &out_buf, sizeof(out_buf), 0,
+  int ret = SENDTO(srtla_sock, &out_buf, sizeof(out_buf), 0,
                    (const sockaddr *)addr, addr_len);
   if (ret != sizeof(out_buf)) {
-    spdlog::error("[{}:{}] Group registration failed: Send error",
+    spdlog::error("[%s:%d] Group registration failed: Send error",
                   print_addr((struct sockaddr *)addr),
                   port_no((struct sockaddr *)addr));
     return -1;
@@ -278,10 +375,10 @@ int register_group(struct sockaddr_storage *addr, char *in_buf, time_t ts) {
 
   conn_groups.push_back(group);
 
-  spdlog::info("[{}:{}] [Group: {}] Group registered",
-               print_addr((struct sockaddr *)addr),
-               port_no((struct sockaddr *)addr),
-               static_cast<void *>(group.get()));
+  const char* addr_str = print_addr((struct sockaddr *)addr);
+  int port = port_no((struct sockaddr *)addr);
+  spdlog::info("[%s:%d] [Group: %p] Group registered",
+               addr_str, port, static_cast<void *>(group.get()));
   return 0;
 }
 
@@ -300,11 +397,12 @@ int conn_reg(struct sockaddr_storage *addr, char *in_buf, time_t ts) {
   srtla_conn_group_ptr group = group_find_by_id(id);
   if (!group) {
     uint16_t header = htobe16(SRTLA_TYPE_REG_NGP);
-    sendto(srtla_sock, &header, sizeof(header), 0, (const sockaddr *)addr,
+    SENDTO(srtla_sock, &header, sizeof(header), 0, (const sockaddr *)addr,
            addr_len);
-    spdlog::error("[{}:{}] Connection registration failed: No group found",
-                  print_addr((struct sockaddr *)addr),
-                  port_no((struct sockaddr *)addr));
+    const char* addr_str = print_addr((struct sockaddr *)addr);
+    int port = port_no((struct sockaddr *)addr);
+    spdlog::error("[%s:%d] Connection registration failed: No group found",
+                  addr_str, port);
     return -1;
   }
 
@@ -315,7 +413,7 @@ int conn_reg(struct sockaddr_storage *addr, char *in_buf, time_t ts) {
   group_find_by_addr(addr, tmp, conn);
   if (tmp && tmp != group) {
     srtla_send_reg_err(addr);
-    spdlog::error("[{}:{}] [Group: {}] Connection registration failed: "
+    spdlog::error("[%s:%d] [Group: %p] Connection registration failed: "
                   "Provided group ID mismatch",
                   print_addr((struct sockaddr *)addr),
                   port_no((struct sockaddr *)addr),
@@ -329,7 +427,7 @@ int conn_reg(struct sockaddr_storage *addr, char *in_buf, time_t ts) {
   if (!conn) {
     if (group->conns.size() >= MAX_CONNS_PER_GROUP) {
       srtla_send_reg_err(addr);
-      spdlog::error("[{}:{}] [Group: {}] Connection registration failed: Max "
+      spdlog::error("[%s:%d] [Group: %p] Connection registration failed: Max "
                     "group conns reached",
                     print_addr((struct sockaddr *)addr),
                     port_no((struct sockaddr *)addr),
@@ -342,11 +440,11 @@ int conn_reg(struct sockaddr_storage *addr, char *in_buf, time_t ts) {
   }
 
   uint16_t header = htobe16(SRTLA_TYPE_REG3);
-  int ret = sendto(srtla_sock, &header, sizeof(header), 0,
+  int ret = SENDTO(srtla_sock, &header, sizeof(header), 0,
                    (const sockaddr *)addr, addr_len);
   if (ret != sizeof(header)) {
     spdlog::error(
-        "[{}:{}] [Group: {}] Connection registration failed: Socket send error",
+        "[%s:%d] [Group: %p] Connection registration failed: Socket send error",
         print_addr((struct sockaddr *)addr), port_no((struct sockaddr *)addr),
         static_cast<void *>(group.get()));
     return -1;
@@ -360,10 +458,10 @@ int conn_reg(struct sockaddr_storage *addr, char *in_buf, time_t ts) {
   // If it all worked, mark this peer as the most recently active one
   group->last_addr = *addr;
 
-  spdlog::info("[{}:{}] [Group: {}] Connection registration",
-               print_addr((struct sockaddr *)addr),
-               port_no((struct sockaddr *)addr),
-               static_cast<void *>(group.get()));
+  const char* addr_str = print_addr((struct sockaddr *)addr);
+  int port = port_no((struct sockaddr *)addr);
+  spdlog::info("[%s:%d] [Group: %p] Connection registration",
+               addr_str, port, static_cast<void *>(group.get()));
   return 0;
 }
 
@@ -376,12 +474,23 @@ void handle_srt_data(srtla_conn_group_ptr g) {
   if (!g)
     return;
 
-  int n = recv(g->srt_sock, &buf, MTU, 0);
+  int n = RECV(g->srt_sock, &buf, MTU, 0);
   if (n < SRT_MIN_LEN) {
-    spdlog::error(
-        "[Group: {}] Failed to read the SRT sock, terminating the group",
+    spdlog::info(
+        "[Group: %p] SRT connection lost, closing socket but keeping group for reconnection",
         static_cast<void *>(g.get()));
-    remove_group(g);
+    
+    // Close the SRT socket but keep the group alive for reconnection
+    if (g->srt_sock > 0) {
+      g->remove_socket_info_file();
+#ifdef _WIN32
+      poll_rem(g->srt_sock);
+#else
+      epoll_rem(g->srt_sock);
+#endif
+      close_socket(g->srt_sock);
+      g->srt_sock = -1;
+    }
     return;
   }
 
@@ -389,20 +498,20 @@ void handle_srt_data(srtla_conn_group_ptr g) {
   if (is_srt_ack(buf, n)) {
     // Broadcast SRT ACKs over all connections for timely delivery
     for (auto &conn : g->conns) {
-      int ret = sendto(srtla_sock, &buf, n, 0, (struct sockaddr *)&conn->addr,
+      int ret = SENDTO(srtla_sock, &buf, n, 0, (struct sockaddr *)&conn->addr,
                        addr_len);
       if (ret != n)
-        spdlog::error("[{}:{}] [Group: {}] Failed to send the SRT ack",
+        spdlog::error("[%s:%d] [Group: %p] Failed to send the SRT ack",
                       print_addr((struct sockaddr *)&conn->addr),
                       port_no((struct sockaddr *)&conn->addr),
                       static_cast<void *>(g.get()));
     }
   } else {
     // send other packets over the most recently used SRTLA connection
-    int ret = sendto(srtla_sock, &buf, n, 0, (struct sockaddr *)&g->last_addr,
+    int ret = SENDTO(srtla_sock, &buf, n, 0, (struct sockaddr *)&g->last_addr,
                      addr_len);
     if (ret != n) {
-      spdlog::error("[{}:{}] [Group: {}] Failed to send the SRT packet",
+      spdlog::error("[%s:%d] [Group: %p] Failed to send the SRT packet",
                     print_addr((struct sockaddr *)&g->last_addr),
                     port_no((struct sockaddr *)&g->last_addr),
                     static_cast<void *>(g.get()));
@@ -421,10 +530,10 @@ void register_packet(srtla_conn_group_ptr group, srtla_conn_ptr conn,
     std::memcpy(&ack.acks, conn->recv_log.begin(),
                 sizeof(uint32_t) * conn->recv_log.max_size());
 
-    int ret = sendto(srtla_sock, &ack, sizeof(ack), 0,
+    int ret = SENDTO(srtla_sock, &ack, sizeof(ack), 0,
                      (struct sockaddr *)&conn->addr, addr_len);
     if (ret != sizeof(ack)) {
-      spdlog::error("[{}:{}] [Group: {}] Failed to send the SRTLA ACK",
+      spdlog::error("[%s:%d] [Group: %p] Failed to send the SRTLA ACK",
                     print_addr((struct sockaddr *)&conn->addr),
                     port_no((struct sockaddr *)&conn->addr),
                     static_cast<void *>(group.get()));
@@ -441,9 +550,9 @@ void handle_srtla_data(time_t ts) {
   struct sockaddr_storage srtla_addr;
   socklen_t len = addr_len;
   int n =
-      recvfrom(srtla_sock, &buf, MTU, 0, (struct sockaddr *)&srtla_addr, &len);
+      RECVFROM(srtla_sock, &buf, MTU, 0, (struct sockaddr *)&srtla_addr, &len);
   if (n < 0) {
-    spdlog::error("Failed to read an srtla packet {}", strerror(errno));
+    spdlog::error("Failed to read an srtla packet %s", strerror(errno));
     return;
   }
 
@@ -470,10 +579,10 @@ void handle_srtla_data(time_t ts) {
 
   // Resend SRTLA keep-alive packets to the sender
   if (is_srtla_keepalive(buf, n)) {
-    int ret = sendto(srtla_sock, &buf, n, 0, (struct sockaddr *)&srtla_addr,
+    int ret = SENDTO(srtla_sock, &buf, n, 0, (struct sockaddr *)&srtla_addr,
                      addr_len);
     if (ret != n) {
-      spdlog::error("[{}:{}] [Group: {}] Failed to send SRTLA Keepalive",
+      spdlog::error("[%s:%d] [Group: %p] Failed to send SRTLA Keepalive",
                     print_addr((struct sockaddr *)&srtla_addr),
                     port_no((struct sockaddr *)&srtla_addr),
                     static_cast<void *>(g.get()));
@@ -497,9 +606,13 @@ void handle_srtla_data(time_t ts) {
 
   // Open a connection to the SRT server for the group
   if (g->srt_sock < 0) {
+#ifdef _WIN32
+    int sock = socket_nonblock_win(AF_INET, SOCK_DGRAM, 0);
+#else
     int sock = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+#endif
     if (sock < 0) {
-      spdlog::error("[Group: {}] Failed to create an SRT socket",
+      spdlog::error("[Group: %p] Failed to create an SRT socket",
                     static_cast<void *>(g.get()));
       remove_group(g);
       return;
@@ -508,29 +621,37 @@ void handle_srtla_data(time_t ts) {
 
     // Set receive buffer size for g->srt_sock
     int bufsize = RECV_BUF_SIZE;
-    int ret = setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
+    int ret = SETSOCKOPT(sock, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
     if (ret != 0) {
-      spdlog::error("failed to set receive buffer size ({})", bufsize);
+      spdlog::error("failed to set receive buffer size (%d)", bufsize);
       remove_group(g);
       return;
     }
 
     // Set send buffer size for g->srt_sock
     int sndbufsize = SEND_BUF_SIZE;
-    ret = setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sndbufsize, sizeof(sndbufsize));
+    ret = SETSOCKOPT(sock, SOL_SOCKET, SO_SNDBUF, &sndbufsize, sizeof(sndbufsize));
     if (ret != 0) {
-      spdlog::error("failed to set send buffer size ({})", bufsize);
+      spdlog::error("failed to set send buffer size (%d)", bufsize);
       remove_group(g);
       return;
     }
   
     // Set g->srt_sock to non-blocking
+#ifdef _WIN32
+    if (fcntl_win(sock, F_SETFL, O_NONBLOCK) == -1) {
+      spdlog::error("failed to set g->srt_sock non-blocking");
+      remove_group(g);
+      return;
+    }
+#else
     int flags = fcntl(sock, F_GETFL, 0);
     if (flags == -1 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) == -1) {
       spdlog::error("failed to set g->srt_sock non-blocking");
       remove_group(g);
       return;
     }
+#endif
 
     // Connect using the appropriate address family
     if (srt_addr.ss_family == AF_INET) {
@@ -540,32 +661,42 @@ void handle_srtla_data(time_t ts) {
       ret = connect(sock, (struct sockaddr *)&srt_addr,
                     sizeof(struct sockaddr_in6));
     } else {
-      spdlog::error("[Group: {}] Invalid address family for SRT server",
+      spdlog::error("[Group: %p] Invalid address family for SRT server",
                     static_cast<void *>(g.get()));
       remove_group(g);
       return;
     }
 
     uint16_t local_port = get_sock_local_port(sock);
-    spdlog::info("[Group: {}] Created SRT socket. Local Port: {}",
+    spdlog::info("[Group: %p] Created SRT socket. Local Port: %d",
                  static_cast<void *>(g.get()), local_port);
 
-    ret = epoll_add(sock, EPOLLIN, g.get());
+#ifdef _WIN32
+    ret = poll_add(sock, POLLIN, g.get());
     if (ret != 0) {
-      spdlog::error("[Group: {}] Failed to add the SRT socket to the epoll",
+      spdlog::error("[Group: %p] Failed to add the SRT socket to the poll",
                     static_cast<void *>(g.get()));
       remove_group(g);
       return;
     }
+#else
+    ret = epoll_add(sock, EPOLLIN, g.get());
+    if (ret != 0) {
+      spdlog::error("[Group: %p] Failed to add the SRT socket to the epoll",
+                    static_cast<void *>(g.get()));
+      remove_group(g);
+      return;
+    }
+#endif
 
     // Write file containing association between local port and client IPs
     g->write_socket_info_file();
   }
 
-  int ret = send(g->srt_sock, &buf, n, 0);
+  int ret = SEND(g->srt_sock, &buf, n, 0);
   if (ret != n) {
     spdlog::error(
-        "[Group: {}] Failed to forward SRTLA packet, terminating the group",
+        "[Group: %p] Failed to forward SRTLA packet, terminating the group",
         static_cast<void *>(g.get()));
     remove_group(g);
   }
@@ -589,7 +720,7 @@ void cleanup_groups_connections(time_t ts) {
   if (!conn_groups.size())
     return;
 
-  spdlog::debug("Starting a cleanup run...");
+  // spdlog::debug("Starting a cleanup run...");
 
   int total_groups = conn_groups.size();
   int total_conns = 0;
@@ -606,22 +737,27 @@ void cleanup_groups_connections(time_t ts) {
          cit != group->conns.end();) {
       auto conn = *cit;
 
-      if ((conn->last_rcvd + CONN_TIMEOUT) < ts) {
+      // Use longer timeout if there's an active SRT connection
+      int timeout = (group->srt_sock > 0) ? CONN_TIMEOUT * 3 : CONN_TIMEOUT;
+      
+      if ((conn->last_rcvd + timeout) < ts) {
         cit = group->conns.erase(cit);
         removed_conns++;
-        spdlog::info("[{}:{}] [Group: {}] Connection removed (timed out)",
+        spdlog::info("[%s:%d] [Group: %p] Connection removed (timed out after %ds)",
                      print_addr((struct sockaddr *)&conn->addr),
                      port_no((struct sockaddr *)&conn->addr),
-                     static_cast<void *>(group.get()));
+                     static_cast<void *>(group.get()), timeout);
       } else {
         cit++;
       }
     }
 
-    if (!group->conns.size() && (group->created_at + GROUP_TIMEOUT) < ts) {
+    // Only remove groups if they have no connections AND no active SRT socket
+    // This allows SRT reconnection even if SRTLA connections have timed out
+    if (!group->conns.size() && group->srt_sock == -1 && (group->created_at + GROUP_TIMEOUT) < ts) {
       git = conn_groups.erase(git);
       removed_groups++;
-      spdlog::info("[Group: {}] Group removed (no connections)",
+      spdlog::info("[Group: %p] Group removed (no connections and no SRT socket)",
                    static_cast<void *>(group.get()));
     } else {
       if (before_conns != group->conns.size())
@@ -630,9 +766,9 @@ void cleanup_groups_connections(time_t ts) {
     }
   }
 
-  spdlog::debug("Clean up run ended. Counted {} groups and {} connections. "
-                "Removed {} groups and {} connections",
-                total_groups, total_conns, removed_groups, removed_conns);
+  // spdlog::debug("Clean up run ended. Counted %d groups and %d connections. "
+  //               "Removed %d groups and %d connections",
+  //               total_groups, total_conns, removed_groups, removed_conns);
 }
 
 /*
@@ -657,7 +793,7 @@ int resolve_srt_addr(const char *host, const char *port) {
   hints.ai_socktype = SOCK_DGRAM;
   int ret = getaddrinfo(host, port, &hints, &srt_addrs);
   if (ret != 0) {
-    spdlog::error("Failed to resolve the address: {}:{}: {}", host, port,
+    spdlog::error("Failed to resolve the address: %s:%s: %s", host, port,
                   gai_strerror(ret));
     return -1;
   }
@@ -670,24 +806,24 @@ int resolve_srt_addr(const char *host, const char *port) {
 
   // Set receive buffer size for tmp_sock
   int bufsize = RECV_BUF_SIZE;
-  ret = setsockopt(tmp_sock, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
+  ret = SETSOCKOPT(tmp_sock, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
   if (ret != 0) {
-    spdlog::error("Failed to set a receive buffer size ({} bytes)", bufsize);
+    spdlog::error("Failed to set a receive buffer size (%d bytes)", bufsize);
     return -1;
   }
 
   // Set send buffer size for tmp_sock
   bufsize = SEND_BUF_SIZE;
-  ret = setsockopt(tmp_sock, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
+  ret = SETSOCKOPT(tmp_sock, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
   if (ret != 0) {
-    spdlog::error("Failed to set a send buffer size ({} bytes)", bufsize);
+    spdlog::error("Failed to set a send buffer size (%d bytes)", bufsize);
     return -1;
   }
 
   int found = -1;
   for (struct addrinfo *addr = srt_addrs; addr != NULL && found == -1;
        addr = addr->ai_next) {
-    spdlog::info("Trying to connect to SRT at {}:{}...",
+    spdlog::info("Trying to connect to SRT at %s:%s...",
                  print_addr((struct sockaddr *)addr->ai_addr), port);
     if (addr->ai_family == AF_INET) {
       ret = connect(tmp_sock, addr->ai_addr, sizeof(struct sockaddr_in));
@@ -698,10 +834,10 @@ int resolve_srt_addr(const char *host, const char *port) {
       continue;
     }
     if (ret == 0) {
-      ret = send(tmp_sock, &hs_packet, sizeof(hs_packet), 0);
+      ret = SEND(tmp_sock, &hs_packet, sizeof(hs_packet), 0);
       if (ret == sizeof(hs_packet)) {
         char buf[MTU];
-        ret = recv(tmp_sock, &buf, MTU, 0);
+        ret = RECV(tmp_sock, &buf, MTU, 0);
         if (ret == sizeof(hs_packet)) {
           spdlog::info("Success");
           // Copy the successful address to srt_addr
@@ -730,7 +866,7 @@ int resolve_srt_addr(const char *host, const char *port) {
       memcpy(&srt_addr, srt_addrs->ai_addr, sizeof(struct sockaddr_in6));
     }
     spdlog::warn("Failed to confirm that a SRT server is reachable at any "
-                 "address. Proceeding with the first address: {}",
+                 "address. Proceeding with the first address: %s",
                  print_addr((struct sockaddr *)&srt_addr));
     found = 0;
   }
@@ -773,6 +909,16 @@ int main(int argc, char **argv) {
 
   if (args.get<bool>("--verbose"))
     spdlog::set_level(spdlog::level::debug);
+  else
+    spdlog::set_level(spdlog::level::info);
+
+#ifdef _WIN32
+  // Initialize Winsock for Windows BEFORE any network operations
+  if (winsock_init() != 0) {
+    spdlog::critical("Winsock initialization failed");
+    exit(EXIT_FAILURE);
+  }
+#endif
 
   // Try to detect if the SRT server is reachable.
   int ret = resolve_srt_addr(srt_hostname.c_str(), srt_port.c_str());
@@ -780,12 +926,18 @@ int main(int argc, char **argv) {
     exit(EXIT_FAILURE);
   }
 
+#ifdef _WIN32
+  // Initialize poll structures for Windows
+  poll_fds.clear();
+  poll_data_vec.clear();
+#else
   // We use epoll for event-driven network I/O
   socket_epoll = epoll_create(1000); // the number is ignored since Linux 2.6.8
   if (socket_epoll < 0) {
     spdlog::critical("epoll creation failed");
     exit(EXIT_FAILURE);
   }
+#endif
 
   // Set up the listener socket for incoming SRT connections
   srtla_sock = socket(AF_INET6, SOCK_DGRAM, 0);
@@ -796,7 +948,7 @@ int main(int argc, char **argv) {
 
   // Disable IPV6_V6ONLY
   int v6only = 0;
-  ret = setsockopt(srtla_sock, IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
+  ret = SETSOCKOPT(srtla_sock, IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
                    sizeof(v6only));
   if (ret < 0) {
     spdlog::critical("Failed to set IPV6_V6ONLY option");
@@ -805,26 +957,33 @@ int main(int argc, char **argv) {
 
   // Set receive buffer size for srtla_sock
   int bufsize = RECV_BUF_SIZE;
-  ret = setsockopt(srtla_sock, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
+  ret = SETSOCKOPT(srtla_sock, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
   if (ret != 0) {
-    spdlog::error("failed to set receive buffer size ({})", bufsize);
+    spdlog::error("failed to set receive buffer size (%d)", bufsize);
     exit(EXIT_FAILURE);
   }
 
   // Set send buffer size for srtla_sock
   bufsize = SEND_BUF_SIZE;
-  ret = setsockopt(srtla_sock, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
+  ret = SETSOCKOPT(srtla_sock, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
   if (ret != 0) {
-    spdlog::error("failed to set send buffer size ({})", bufsize);
+    spdlog::error("failed to set send buffer size (%d)", bufsize);
     exit(EXIT_FAILURE);
   }
 
   // Set srtla_sock to non-blocking
+#ifdef _WIN32
+  if (fcntl_win(srtla_sock, F_SETFL, O_NONBLOCK) == -1) {
+    spdlog::error("failed to set srtla_sock non-blocking");
+    exit(EXIT_FAILURE);
+  }
+#else
   int flags = fcntl(srtla_sock, F_GETFL, 0);
   if (flags == -1 || fcntl(srtla_sock, F_SETFL, flags | O_NONBLOCK) == -1) {
     spdlog::error("failed to set srtla_sock non-blocking");
     exit(EXIT_FAILURE);
   }
+#endif
 
   struct sockaddr_in6 listen_addr = {};
   listen_addr.sin6_family = AF_INET6;
@@ -838,17 +997,29 @@ int main(int argc, char **argv) {
     exit(EXIT_FAILURE);
   }
 
+#ifdef _WIN32
+  ret = poll_add(srtla_sock, POLLIN, NULL);
+  if (ret != 0) {
+    spdlog::critical("Failed to add the SRTLA sock to the poll");
+    exit(EXIT_FAILURE);
+  }
+#else
   ret = epoll_add(srtla_sock, EPOLLIN, NULL);
   if (ret != 0) {
     spdlog::critical("Failed to add the SRTLA sock to the epoll");
     exit(EXIT_FAILURE);
   }
+#endif
 
   spdlog::info("srtla_rec is now running");
 
   while (true) {
+#ifdef _WIN32
+    int eventcnt = poll(poll_fds.data(), (nfds_t)poll_fds.size(), 1000);
+#else
     struct epoll_event events[MAX_EPOLL_EVENTS];
     int eventcnt = epoll_wait(socket_epoll, events, MAX_EPOLL_EVENTS, 1000);
+#endif
 
     time_t ts = 0;
     int ret = get_seconds(&ts);
@@ -856,6 +1027,24 @@ int main(int argc, char **argv) {
       spdlog::error("Failed to get the current time");
 
     size_t group_cnt;
+#ifdef _WIN32
+    for (int i = 0; i < eventcnt && i < (int)poll_fds.size(); i++) {
+      if (poll_fds[i].revents & POLLIN) {
+        group_cnt = conn_groups.size();
+        if (poll_data_vec[i].priv_data == NULL) {
+          handle_srtla_data(ts);
+        } else {
+          auto g = static_cast<srtla_conn_group *>(poll_data_vec[i].priv_data);
+          handle_srt_data(group_find_by_id(g->id.data()));
+        }
+
+        /* If we've removed a group due to a socket error, then we might have
+           pending events already waiting for us. Break and get updated list */
+        if (conn_groups.size() < group_cnt)
+          break;
+      }
+    }
+#else
     for (int i = 0; i < eventcnt; i++) {
       group_cnt = conn_groups.size();
       if (events[i].data.ptr == NULL) {
@@ -871,6 +1060,7 @@ int main(int argc, char **argv) {
       if (conn_groups.size() < group_cnt)
         break;
     } // for
+#endif
 
     cleanup_groups_connections(ts);
   }

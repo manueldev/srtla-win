@@ -22,7 +22,11 @@
 
 #include <memory>
 
+#ifdef SPDLOG_DISABLED
+#include "simple_spdlog.h"
+#else
 #include <spdlog/spdlog.h>
+#endif
 
 extern "C" {
 #include "common.h"
@@ -37,7 +41,11 @@ extern "C" {
 
 #define RECV_ACK_INT 10
 
+#ifdef _WIN32
+#define SRT_SOCKET_INFO_PREFIX "srtla-group-"
+#else
 #define SRT_SOCKET_INFO_PREFIX "/tmp/srtla-group-"
+#endif
 
 struct srtla_conn {
     struct sockaddr_storage addr;

@@ -21,7 +21,11 @@
 
 #include <memory>
 
+#ifdef SPDLOG_DISABLED
+#include "simple_spdlog.h"
+#else
 #include <spdlog/spdlog.h>
+#endif
 
 extern "C" {
 #include "common.h"

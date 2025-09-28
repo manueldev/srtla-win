@@ -14,3 +14,10 @@ CMakeUserPresets.json
 irltk_srtla_rec
 srtla_rec
 srtla_send
+
+# Ignorar ejecutables y DLL
+*.exe
+*.dll
+
+# Ignorar archivos específicos
+ips.txt
